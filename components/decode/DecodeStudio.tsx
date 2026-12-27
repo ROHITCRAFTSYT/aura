@@ -1,5 +1,6 @@
 "use client";
 
+import { MAX_TEXT_CHARS } from "@/lib/chatLimits";
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { Card, Pill, SectionLabel } from "@/components/ui/Card";
@@ -99,6 +100,7 @@ export function DecodeStudio() {
             id="decode-text"
             ref={textRef}
             value={text}
+            maxLength={MAX_TEXT_CHARS}
             onChange={(e) => setText(e.target.value)}
             rows={4}
             placeholder="Paste what they said, or describe what happened…"
@@ -118,6 +120,7 @@ export function DecodeStudio() {
             id="decode-context"
             type="text"
             value={context}
+            maxLength={MAX_TEXT_CHARS}
             onChange={(e) => setContext(e.target.value)}
             placeholder="e.g. it's my manager, or we had an argument yesterday"
             autoComplete="off"

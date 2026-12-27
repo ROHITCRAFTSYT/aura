@@ -1,5 +1,6 @@
 "use client";
 
+import { MAX_MESSAGE_CHARS } from "@/lib/chatLimits";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { Card, Pill, SectionLabel } from "@/components/ui/Card";
@@ -337,6 +338,7 @@ export function PracticeStudio() {
               ref={inputRef}
               type="text"
               value={input}
+              maxLength={MAX_MESSAGE_CHARS}
               onChange={(e) => setInput(e.target.value)}
               placeholder="Type what you'd say…"
               autoComplete="off"

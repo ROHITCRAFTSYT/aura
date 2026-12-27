@@ -37,13 +37,20 @@ export interface ProviderPreset {
   needsBaseUrl?: boolean;
 }
 
+export const ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-6";
+
+/** Replace Claude 3.5 Sonnet, which was retired, in settings saved before the change. */
+export function currentModel(model: string): string {
+  return model.startsWith("claude-3-5-sonnet") ? ANTHROPIC_DEFAULT_MODEL : model;
+}
+
 export const PROVIDERS: ProviderPreset[] = [
   {
     value: "anthropic",
     label: "Anthropic — Claude",
     kind: "anthropic",
     baseUrl: "https://api.anthropic.com",
-    defaultModel: "claude-3-5-sonnet-latest",
+    defaultModel: ANTHROPIC_DEFAULT_MODEL,
     keyHint: "sk-ant-…",
     keysUrl: "https://console.anthropic.com/settings/keys",
   },
@@ -146,7 +153,7 @@ export function loadAiConfig(): AiConfig | null {
     return {
       provider,
       apiKey: parsed.apiKey,
-      model: parsed.model || preset.defaultModel,
+      model: currentModel(parsed.model || preset.defaultModel),
       baseUrl: parsed.baseUrl || preset.baseUrl,
     };
   } catch {

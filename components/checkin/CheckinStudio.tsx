@@ -1,5 +1,6 @@
 "use client";
 
+import { MAX_TEXT_CHARS } from "@/lib/chatLimits";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { Card, Pill, SectionLabel } from "@/components/ui/Card";
@@ -211,6 +212,7 @@ export function CheckinStudio() {
           <textarea
             id="checkin-note"
             value={note}
+            maxLength={MAX_TEXT_CHARS}
             onChange={(e) => setNote(e.target.value)}
             rows={3}
             placeholder="A word, a sentence, or nothing at all…"
