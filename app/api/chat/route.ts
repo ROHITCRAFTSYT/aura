@@ -1,14 +1,23 @@
+import { lookup } from "node:dns/promises";
 import { NextResponse } from "next/server";
 import type {
   ChatRequest,
   ChatResponse,
   ChatMessage,
-  Difficulty,
   PracticeReply,
   DecodeResult,
   CheckinResult,
 } from "@/lib/types";
 import type { AiPayload, ProviderKind } from "@/lib/aiConfig";
+import { ANTHROPIC_DEFAULT_MODEL, currentModel } from "@/lib/aiConfig";
+import {
+  cleanDifficulty,
+  cleanMessages,
+  cleanText,
+  createRateLimiter,
+  isAllowedBaseUrl,
+} from "@/lib/chatGuards";
+import { MAX_BODY_BYTES } from "@/lib/chatLimits";
 import { getScenario, SCENARIOS } from "@/lib/scenarios";
 import { practiceSystem, decodeSystem, checkinSystem } from "@/lib/prompts";
 import {
@@ -21,7 +30,12 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const ENV_MODEL = "claude-opus-4-8";
-const MAX_TOKENS = 700;
+// Current Claude models think before answering, and thinking counts towards this.
+const ANTHROPIC_MAX_TOKENS = 4_000;
+const OPENAI_MAX_TOKENS = 700;
+const SERVER_KEY_REQUESTS_PER_MINUTE = 20;
+
+const allowServerKeyRequest = createRateLimiter(SERVER_KEY_REQUESTS_PER_MINUTE);
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -92,12 +106,8 @@ function readUserAi(body: unknown): AiPayload | null {
   const apiKey = typeof ai.apiKey === "string" ? ai.apiKey.trim() : "";
   if (!apiKey) return null;
   const kind: ProviderKind = ai.kind === "anthropic" ? "anthropic" : "openai";
-  const model =
-    typeof ai.model === "string" && ai.model.trim()
-      ? ai.model.trim()
-      : kind === "anthropic"
-        ? "claude-3-5-sonnet-latest"
-        : "gpt-4o-mini";
+  const requested = typeof ai.model === "string" ? currentModel(ai.model.trim()) : "";
+  const model = requested || (kind === "anthropic" ? ANTHROPIC_DEFAULT_MODEL : "gpt-4o-mini");
   let baseUrl =
     typeof ai.baseUrl === "string" ? ai.baseUrl.trim().replace(/\/+$/, "") : "";
   if (!baseUrl)
@@ -105,12 +115,25 @@ function readUserAi(body: unknown): AiPayload | null {
   return { kind, apiKey, model, baseUrl };
 }
 
+async function resolveHost(host: string): Promise<string[]> {
+  return (await lookup(host, { all: true })).map((entry) => entry.address);
+}
+
+/** The proxy in front of us appends the caller, so only the last hop is trustworthy. */
+function clientId(request: Request): string {
+  const hops = (request.headers.get("x-forwarded-for") ?? "").split(",");
+  return hops[hops.length - 1].trim() || "unknown";
+}
+
 /** User key wins; otherwise fall back to a server ANTHROPIC_API_KEY if present. */
-function effectiveAi(body: unknown): AiPayload | null {
+async function effectiveAi(body: unknown, request: Request): Promise<AiPayload | null> {
   const user = readUserAi(body);
-  if (user) return user;
+  if (user) {
+    const allowLocal = process.env.NODE_ENV !== "production";
+    return (await isAllowedBaseUrl(user.baseUrl, resolveHost, allowLocal)) ? user : null;
+  }
   const env = process.env.ANTHROPIC_API_KEY;
-  if (env && env.trim()) {
+  if (env && env.trim() && allowServerKeyRequest(clientId(request))) {
     return {
       kind: "anthropic",
       apiKey: env.trim(),
@@ -134,6 +157,7 @@ async function callLLM(
       const res = await fetch(`${ai.baseUrl}/v1/messages`, {
         method: "POST",
         signal: controller.signal,
+        redirect: "error",
         headers: {
           "content-type": "application/json",
           "x-api-key": ai.apiKey,
@@ -141,7 +165,7 @@ async function callLLM(
         },
         body: JSON.stringify({
           model: ai.model,
-          max_tokens: MAX_TOKENS,
+          max_tokens: ANTHROPIC_MAX_TOKENS,
           system,
           messages: messages.map((m) => ({ role: m.role, content: m.content })),
         }),
@@ -158,13 +182,14 @@ async function callLLM(
     const res = await fetch(`${ai.baseUrl}/chat/completions`, {
       method: "POST",
       signal: controller.signal,
+      redirect: "error",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${ai.apiKey}`,
       },
       body: JSON.stringify({
         model: ai.model,
-        max_tokens: MAX_TOKENS,
+        max_tokens: OPENAI_MAX_TOKENS,
         messages: [
           { role: "system", content: system },
           ...messages.map((m) => ({ role: m.role, content: m.content })),
@@ -237,12 +262,16 @@ function validateCheckin(data: unknown): CheckinResult | null {
 export async function POST(request: Request): Promise<Response> {
   let raw: unknown;
   try {
-    raw = await request.json();
+    const text = await request.text();
+    if (text.length > MAX_BODY_BYTES) {
+      return NextResponse.json({ error: "Request too large." }, { status: 413 });
+    }
+    raw = JSON.parse(text);
   } catch {
     return NextResponse.json(genericCheckinFallback());
   }
 
-  const ai = effectiveAi(raw);
+  const ai = await effectiveAi(raw, request);
   const body = raw as ChatRequest;
 
   try {
@@ -270,8 +299,8 @@ async function handlePractice(
   ai: AiPayload | null,
 ): Promise<ChatResponse> {
   const scenario = getScenario(body.scenarioId) ?? SCENARIOS[0];
-  const difficulty: Difficulty = body.difficulty ?? "real";
-  const messages: ChatMessage[] = Array.isArray(body.messages) ? body.messages : [];
+  const difficulty = cleanDifficulty(body.difficulty);
+  const messages = cleanMessages(body.messages);
 
   if (ai) {
     try {
@@ -294,8 +323,8 @@ async function handleDecode(
   body: Extract<ChatRequest, { mode: "decode" }>,
   ai: AiPayload | null,
 ): Promise<ChatResponse> {
-  const text = typeof body.text === "string" ? body.text : "";
-  const context = typeof body.context === "string" ? body.context : undefined;
+  const text = cleanText(body.text);
+  const context = cleanText(body.context) || undefined;
 
   if (ai) {
     try {
@@ -319,7 +348,7 @@ async function handleCheckin(
 ): Promise<ChatResponse> {
   const mood = clampInt(body.mood, 1, 5, 3);
   const energy = clampInt(body.energy, 1, 5, 3);
-  const note = typeof body.note === "string" ? body.note : undefined;
+  const note = cleanText(body.note) || undefined;
 
   if (ai) {
     try {
@@ -351,8 +380,8 @@ function genericCheckinFallback(): ChatResponse {
 function safeFallbackFor(body: ChatRequest | undefined): ChatResponse {
   if (body?.mode === "practice") {
     const scenario = getScenario(body.scenarioId) ?? SCENARIOS[0];
-    const difficulty: Difficulty = body.difficulty ?? "real";
-    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const difficulty = cleanDifficulty(body.difficulty);
+    const messages = cleanMessages(body.messages);
     return {
       mode: "practice",
       source: "fallback",
@@ -363,7 +392,7 @@ function safeFallbackFor(body: ChatRequest | undefined): ChatResponse {
     return {
       mode: "decode",
       source: "fallback",
-      data: decodeFallback(typeof body.text === "string" ? body.text : "", body.context),
+      data: decodeFallback(cleanText(body.text), cleanText(body.context) || undefined),
     };
   }
   if (body?.mode === "checkin") {
@@ -373,7 +402,7 @@ function safeFallbackFor(body: ChatRequest | undefined): ChatResponse {
       data: checkinFallback(
         clampInt(body.mood, 1, 5, 3),
         clampInt(body.energy, 1, 5, 3),
-        body.note,
+        cleanText(body.note) || undefined,
       ),
     };
   }
